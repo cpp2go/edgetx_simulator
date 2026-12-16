@@ -1,4 +1,4 @@
-checksum: 58031
+checksum: 20558
 manuallyEdited: 0
 timezoneMinutes: 0
 ppmunit: 0
@@ -77,7 +77,7 @@ beepMode: mode_nokeys
 alarmsFlash: 0
 disableMemoryWarning: 0
 disableAlarmWarning: 0
-stickMode: 0
+stickMode: 1
 timezone: 0
 adjustRTC: 0
 inactivityTimer: 10
@@ -98,7 +98,7 @@ speakerVolume: 12
 vBatMin: 61
 vBatMax: 84
 backlightBright: 0
-globalTimer: 0
+globalTimer: 583
 bluetoothBaudrate: 0
 bluetoothMode: OFF
 countryCode: 0

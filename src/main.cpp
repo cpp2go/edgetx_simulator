@@ -779,10 +779,10 @@ int readStickMode(const fs::path& radioYml) {
 }
 
 void applyStickMode(int mode) {
-    g_left.y = 0.5f;
+    // Left stick rests at the bottom. The right stick starts centered.
+    (void)mode;
+    g_left.y = 1.f;
     g_right.y = 0.5f;
-    if (mode == 1 || mode == 3) g_left.y = 1.f;
-    else g_right.y = 1.f;
 }
 
 void moveDrag(int x, int y) {

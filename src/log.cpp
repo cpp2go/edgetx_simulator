@@ -33,6 +33,8 @@ void log_line(const char* fmt, ...) {
     va_end(ap);
 
     std::lock_guard<std::mutex> lock(g_lock);
+    // No console when the log window is hidden. Skip stderr so those writes
+    // are not lost into a detached handle.
     int fd = _fileno(stderr);
     HANDLE console = fd >= 0 ? reinterpret_cast<HANDLE>(_get_osfhandle(fd)) : INVALID_HANDLE_VALUE;
     DWORD mode = 0;
@@ -43,7 +45,7 @@ void log_line(const char* fmt, ...) {
         DWORD wrote = 0;
         WriteConsoleW(console, line.c_str(), static_cast<DWORD>(wide - 1), &wrote, nullptr);
         WriteConsoleW(console, L"\r\n", 2, &wrote, nullptr);
-    } else {
+    } else if (GetConsoleWindow()) {
         std::fputs(buf, stderr);
         std::fputc('\n', stderr);
         std::fflush(stderr);

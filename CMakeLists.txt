@@ -34,6 +34,12 @@ target_compile_options(edgetx_simulator PRIVATE
     -Wall -Wextra -Wno-unused-parameter
     -finput-charset=UTF-8 -fexec-charset=UTF-8)
 target_link_options(edgetx_simulator PRIVATE -pthread)
+# The log window is the process console. Leave this OFF to hide it; logs still
+# go to module_link.txt. Turn it ON to bring the console back.
+option(EDGETX_LOG_CONSOLE "Show the log console window" OFF)
+if(NOT EDGETX_LOG_CONSOLE)
+    target_link_options(edgetx_simulator PRIVATE -Wl,--subsystem,windows,-e,mainCRTStartup)
+endif()
 
 target_link_libraries(edgetx_simulator PRIVATE
     "${EDGETX_SIM_LIB}"
