@@ -749,9 +749,22 @@ void seedCard(const fs::path& from, const fs::path& to) {
 }
 
 fs::path exeDir() {
-    char buf[MAX_PATH];
-    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    buf.resize(n);
     return fs::path(buf).parent_path();
+}
+
+// A card shipped beside the program (the installer layout) wins. A dev build
+// has no card there and keeps using the tree next to the sources.
+fs::path defaultSd() {
+    const fs::path beside = exeDir() / "sdcard";
+    std::error_code ec;
+    if (fs::exists(beside / "RADIO", ec) || fs::exists(beside / "MODELS", ec) ||
+        fs::exists(beside / "SCRIPTS", ec)) {
+        return beside;
+    }
+    return fs::path(EDGETX_SD_DIR);
 }
 
 std::string argValue(int argc, char** argv, const char* key) {
@@ -1065,7 +1078,7 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 
-    const fs::path sd = argValue(argc, argv, "--sd").empty() ? fs::path(EDGETX_SD_DIR)
+    const fs::path sd = argValue(argc, argv, "--sd").empty() ? defaultSd()
                                                              : fs::path(argValue(argc, argv, "--sd"));
     fs::path seed = argValue(argc, argv, "--seed");
     if (seed.empty()) seed = fs::path(EDGETX_SEED_DIR);
