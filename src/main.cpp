@@ -17,8 +17,9 @@
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
+#define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
-#include <mmsystem.h>
+#include <dinput.h>
 
 namespace fs = std::filesystem;
 
@@ -87,8 +88,18 @@ RECT g_keys[7]{};
 const wchar_t* g_keyLabel[7] = {L"SYS", L"PAGE<", L"RTN", L"MDL", L"PAGE>", L"TELE", L"Enter"};
 const int g_keyId[7] = {kKeySys, kKeyPageUp, kKeyExit, kKeyModel, kKeyPageDn, kKeyTele, kKeyEnter};
 int g_panelBottom = 360;
+int g_layoutW = 0;
+int g_layoutH = 0;
+int g_viewX = 0;
+int g_viewY = 0;
+int g_viewW = 0;
+int g_viewH = 0;
 bool g_touching = false;
 bool g_joy = false;
+// Bits 0..7: left X/Y, right X/Y, S1, S2, left slider, right slider.
+uint8_t g_usbAxis = 0;
+// Button index exists on the connected device (not whether it is held).
+bool g_usbHasBtn[40] = {};
 int g_heldKey = -1;
 int g_heldSw = -1;
 uint32_t g_cfsColor[6] = {};
@@ -101,6 +112,7 @@ int g_lcdW = 0;
 int g_lcdH = 0;
 HFONT g_font = nullptr;
 HFONT g_fontSm = nullptr;
+HFONT g_fontKey = nullptr;
 std::wstring g_badgeText;
 
 std::wstring widen(const std::string& s) {
@@ -144,13 +156,7 @@ void publishTrim(int index) {
     simu::setTrim(static_cast<uint8_t>(index), value);
 }
 
-uint16_t joyNorm(DWORD pos, UINT lo, UINT hi, bool invert) {
-    if (hi <= lo) return 2048;
-    uint32_t v = static_cast<uint32_t>((static_cast<uint64_t>(pos - lo) * 4096) / (hi - lo));
-    if (v > 4096) v = 4096;
-    if (invert) v = 4096 - v;
-    return static_cast<uint16_t>(v);
-}
+void nudgeTrim(int index, float delta);
 
 void applyJoyStick(uint16_t value, Stick& stick, bool horizontal) {
     const float u = value / 4096.f;
@@ -158,25 +164,261 @@ void applyJoyStick(uint16_t value, Stick& stick, bool horizontal) {
     else stick.y = stick.invertY ? 1.f - u : u;
 }
 
-bool pollJoystick() {
-    JOYINFOEX info{};
-    info.dwSize = sizeof(info);
-    info.dwFlags = JOY_RETURNALL;
-    if (joyGetPosEx(JOYSTICKID1, &info) != JOYERR_NOERROR) {
-        g_joy = false;
+// First USB game controller. Axes, in order: left X/Y, right X/Y, S1, S2,
+// left slider, right slider. Buttons, in order:
+//   0..13   SA..SG, two each (toward the top of the panel, then the bottom;
+//           neither held is the center)
+//   14      SH held down
+//   15..20  SW1..SW6 held down
+//   21..27  SYS, PAGE<, RTN, MDL, PAGE>, TELE, Enter
+//   28..39  trims 0..5, two each (decrease, then increase)
+// The hat scrolls the roller.
+bool usbHasBtn(int index) {
+    return index >= 0 && index < 40 && g_usbHasBtn[index];
+}
+
+bool usbOwnsSwitch(int index) {
+    if (index >= 0 && index < 7) return usbHasBtn(index * 2) && usbHasBtn(index * 2 + 1);
+    if (index == 7) return usbHasBtn(14);
+    if (index >= 10 && index < 16) return usbHasBtn(15 + (index - 10));
+    return false;
+}
+
+struct UsbDevice {
+    IDirectInput8W* di = nullptr;
+    IDirectInputDevice8W* dev = nullptr;
+    bool axisOn[8] = {};
+    int pov = -1;
+    uint32_t trimMs = 0;
+    bool keyDown[7] = {};
+};
+
+UsbDevice g_usb;
+
+struct UsbPick {
+    IDirectInput8W* di = nullptr;
+    IDirectInputDevice8W* dev = nullptr;
+    wchar_t name[MAX_PATH] = {};
+};
+
+BOOL CALLBACK pickUsbDevice(const DIDEVICEINSTANCEW* inst, void* ctx) {
+    auto* pick = static_cast<UsbPick*>(ctx);
+    if (FAILED(pick->di->CreateDevice(inst->guidInstance, &pick->dev, nullptr))) return DIENUM_CONTINUE;
+    wcsncpy(pick->name, inst->tszProductName, MAX_PATH - 1);
+    return DIENUM_STOP;
+}
+
+struct UsbObjects {
+    IDirectInputDevice8W* dev = nullptr;
+    bool axisOn[8] = {};
+    bool button[40] = {};
+};
+
+BOOL CALLBACK scanUsbObjects(const DIDEVICEOBJECTINSTANCEW* obj, void* ctx) {
+    auto* scan = static_cast<UsbObjects*>(ctx);
+    if (obj->dwType & DIDFT_AXIS) {
+        DIPROPRANGE range{};
+        range.diph.dwSize = sizeof(range);
+        range.diph.dwHeaderSize = sizeof(range.diph);
+        range.diph.dwHow = DIPH_BYID;
+        range.diph.dwObj = obj->dwType;
+        range.lMin = 0;
+        range.lMax = 4096;
+        scan->dev->SetProperty(DIPROP_RANGE, &range.diph);
+        const DWORD ofs = obj->dwOfs;
+        if (ofs == DIJOFS_X) scan->axisOn[0] = true;
+        else if (ofs == DIJOFS_Y) scan->axisOn[1] = true;
+        else if (ofs == DIJOFS_Z) scan->axisOn[2] = true;
+        else if (ofs == DIJOFS_RX) scan->axisOn[3] = true;
+        else if (ofs == DIJOFS_RY) scan->axisOn[4] = true;
+        else if (ofs == DIJOFS_RZ) scan->axisOn[5] = true;
+        else if (ofs == DIJOFS_SLIDER(0)) scan->axisOn[6] = true;
+        else if (ofs == DIJOFS_SLIDER(1)) scan->axisOn[7] = true;
+    } else if (obj->dwType & DIDFT_BUTTON) {
+        for (int i = 0; i < 40; ++i) {
+            if (obj->dwOfs == static_cast<DWORD>(DIJOFS_BUTTON(i))) scan->button[i] = true;
+        }
+    }
+    return DIENUM_CONTINUE;
+}
+
+void closeUsb() {
+    if (g_usb.dev) {
+        g_usb.dev->Unacquire();
+        g_usb.dev->Release();
+        g_usb.dev = nullptr;
+    }
+    if (g_usb.di) {
+        g_usb.di->Release();
+        g_usb.di = nullptr;
+    }
+    g_joy = false;
+    g_usbAxis = 0;
+    std::fill(std::begin(g_usbHasBtn), std::end(g_usbHasBtn), false);
+    g_usb.pov = -1;
+    std::fill(std::begin(g_usb.keyDown), std::end(g_usb.keyDown), false);
+}
+
+bool openUsb() {
+    closeUsb();
+    if (FAILED(DirectInput8Create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W,
+                                  reinterpret_cast<void**>(&g_usb.di), nullptr))) {
+        g_usb.di = nullptr;
         return false;
     }
-    JOYCAPS caps{};
-    if (joyGetDevCaps(JOYSTICKID1, &caps, sizeof(caps)) != JOYERR_NOERROR) return false;
+    UsbPick pick;
+    pick.di = g_usb.di;
+    g_usb.di->EnumDevices(DI8DEVCLASS_GAMECTRL, pickUsbDevice, &pick, DIEDFL_ATTACHEDONLY);
+    if (!pick.dev) {
+        closeUsb();
+        return false;
+    }
+    g_usb.dev = pick.dev;
+    if (FAILED(g_usb.dev->SetDataFormat(&c_dfDIJoystick2)) ||
+        FAILED(g_usb.dev->SetCooperativeLevel(g_hwnd, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE))) {
+        closeUsb();
+        return false;
+    }
+    DIPROPDWORD mode{};
+    mode.diph.dwSize = sizeof(mode);
+    mode.diph.dwHeaderSize = sizeof(mode.diph);
+    mode.diph.dwObj = 0;
+    mode.diph.dwHow = DIPH_DEVICE;
+    mode.dwData = DIPROPAXISMODE_ABS;
+    g_usb.dev->SetProperty(DIPROP_AXISMODE, &mode.diph);
+
+    UsbObjects scan;
+    scan.dev = g_usb.dev;
+    g_usb.dev->EnumObjects(scanUsbObjects, &scan, DIDFT_AXIS | DIDFT_BUTTON);
+    int axes = 0;
+    int buttons = 0;
+    g_usbAxis = 0;
+    for (int i = 0; i < 8; ++i) {
+        g_usb.axisOn[i] = scan.axisOn[i];
+        if (!scan.axisOn[i]) continue;
+        g_usbAxis = static_cast<uint8_t>(g_usbAxis | (1u << i));
+        ++axes;
+    }
+    for (int i = 0; i < 40; ++i) {
+        g_usbHasBtn[i] = scan.button[i];
+        if (scan.button[i]) ++buttons;
+    }
+    if (FAILED(g_usb.dev->Acquire())) {
+        closeUsb();
+        return false;
+    }
     g_joy = true;
-    applyJoyStick(joyNorm(info.dwXpos, caps.wXmin, caps.wXmax, false), g_left, true);
-    applyJoyStick(joyNorm(info.dwYpos, caps.wYmin, caps.wYmax, true), g_left, false);
-    if (caps.wCaps & JOYCAPS_HASZ)
-        applyJoyStick(joyNorm(info.dwZpos, caps.wZmin, caps.wZmax, false), g_right, true);
-    if (caps.wCaps & JOYCAPS_HASR)
-        applyJoyStick(joyNorm(info.dwRpos, caps.wRmin, caps.wRmax, true), g_right, false);
-    if (caps.wCaps & JOYCAPS_HASU) g_ls = joyNorm(info.dwUpos, caps.wUmin, caps.wUmax, false) / 4096.f;
-    if (caps.wCaps & JOYCAPS_HASV) g_rs = joyNorm(info.dwVpos, caps.wVmin, caps.wVmax, false) / 4096.f;
+    char name[MAX_PATH * 3] = {};
+    WideCharToMultiByte(CP_UTF8, 0, pick.name, -1, name, sizeof(name), nullptr, nullptr);
+    log_line("usb: %s  axes %d  buttons %d", name[0] ? name : "game controller", axes, buttons);
+    return true;
+}
+
+float usbUnit(LONG value) {
+    if (value < 0) value = 0;
+    if (value > 4096) value = 4096;
+    return static_cast<float>(value) / 4096.f;
+}
+
+bool usbDown(const DIJOYSTATE2& st, int index) {
+    return usbHasBtn(index) && (st.rgbButtons[index] & 0x80) != 0;
+}
+
+void applyUsbSwitch(int index, int8_t state) {
+    if (g_switches[index] == state) return;
+    g_switches[index] = state;
+    simu::setSwitch(static_cast<uint8_t>(index), state);
+}
+
+bool pollJoystick() {
+    if (!g_usb.dev) {
+        static uint32_t nextTry = 0;
+        const uint32_t now = GetTickCount();
+        if (now < nextTry) return false;
+        nextTry = now + 1000;
+        if (!openUsb()) return false;
+    }
+    HRESULT hr = g_usb.dev->Poll();
+    if (FAILED(hr)) hr = g_usb.dev->Acquire();
+    if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
+        closeUsb();
+        return false;
+    }
+    DIJOYSTATE2 st{};
+    if (FAILED(g_usb.dev->GetDeviceState(sizeof(st), &st))) {
+        closeUsb();
+        return false;
+    }
+
+    const bool dragLeft = g_drag == DragKind::Stick && g_dragIndex == 0;
+    const bool dragRight = g_drag == DragKind::Stick && g_dragIndex == 1;
+    auto axis16 = [](LONG value) {
+        if (value < 0) value = 0;
+        if (value > 4096) value = 4096;
+        return static_cast<uint16_t>(value);
+    };
+    if (!dragLeft && g_usb.axisOn[0]) g_left.x = usbUnit(st.lX);
+    if (!dragLeft && g_usb.axisOn[1]) applyJoyStick(static_cast<uint16_t>(4096 - axis16(st.lY)), g_left, false);
+    if (!dragRight && g_usb.axisOn[2]) g_right.x = usbUnit(st.lZ);
+    if (!dragRight && g_usb.axisOn[3]) applyJoyStick(static_cast<uint16_t>(4096 - axis16(st.lRx)), g_right, false);
+    if (!(g_drag == DragKind::Pot && g_dragIndex == 0) && g_usb.axisOn[4]) g_s1 = usbUnit(st.lRy);
+    if (!(g_drag == DragKind::Pot && g_dragIndex == 1) && g_usb.axisOn[5]) g_s2 = usbUnit(st.lRz);
+    if (!(g_drag == DragKind::Fader && g_dragIndex == 0) && g_usb.axisOn[6]) g_ls = usbUnit(st.rglSlider[0]);
+    if (!(g_drag == DragKind::Fader && g_dragIndex == 1) && g_usb.axisOn[7]) g_rs = usbUnit(st.rglSlider[1]);
+
+    for (int i = 0; i < 7; ++i) {
+        if (!usbOwnsSwitch(i)) continue;
+        if (g_drag == DragKind::Switch && g_dragIndex == i) continue;
+        int8_t state = 0;
+        if (usbDown(st, i * 2)) state = -1;
+        else if (usbDown(st, i * 2 + 1)) state = 1;
+        applyUsbSwitch(i, state);
+    }
+    if (usbOwnsSwitch(7) && !(g_drag == DragKind::Switch && g_dragIndex == 7)) {
+        if (usbDown(st, 14)) applyUsbSwitch(7, 1);
+        else if (!g_shLock) applyUsbSwitch(7, -1);
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!usbOwnsSwitch(10 + i) || g_heldSw == i) continue;
+        applyUsbSwitch(10 + i, usbDown(st, 15 + i) ? 1 : -1);
+    }
+
+    for (int i = 0; i < 7; ++i) {
+        if (!usbHasBtn(21 + i)) continue;
+        const bool down = usbDown(st, 21 + i);
+        if (down == g_usb.keyDown[i]) continue;
+        g_usb.keyDown[i] = down;
+        if (!down && g_heldKey == g_keyId[i]) continue;
+        simu::setKey(static_cast<uint8_t>(g_keyId[i]), down);
+    }
+
+    const uint32_t now = GetTickCount();
+    if (now - g_usb.trimMs >= 48) {
+        bool nudged = false;
+        for (int t = 0; t < 6; ++t) {
+            if (g_drag == DragKind::Trim && g_dragIndex == t) continue;
+            float delta = 0.f;
+            if (usbDown(st, 28 + t * 2)) delta -= 0.02f;
+            if (usbDown(st, 29 + t * 2)) delta += 0.02f;
+            if (delta == 0.f) continue;
+            nudgeTrim(t, delta);
+            nudged = true;
+        }
+        if (nudged) g_usb.trimMs = now;
+    }
+
+    int pov = -1;
+    if (st.rgdwPOV[0] != 0xFFFFFFFF) {
+        const DWORD hat = st.rgdwPOV[0];
+        if (hat < 4500 || hat > 31500) pov = 0;
+        else if (hat > 13500 && hat < 22500) pov = 1;
+    }
+    if (pov != g_usb.pov) {
+        if (pov == 0) simu::rotary(-1);
+        else if (pov == 1) simu::rotary(1);
+        g_usb.pov = pov;
+    }
+
     publishAnalogs();
     return true;
 }
@@ -259,11 +501,11 @@ void layout(int w, int h) {
     if (g_panelBottom > h - 180) g_panelBottom = h - 180;
 
     const int stageH = h - g_panelBottom;
-    const int btnW = 54;
-    const int btnH = 22;
-    const int btnGap = 6;
-    const int lcdGap = 6;
-    const int outer = 8;
+    const int btnW = 72;
+    const int btnH = 32;
+    const int btnGap = 8;
+    const int lcdGap = 10;
+    const int outer = 12;
     const int side = outer + btnW + lcdGap;
     const int availW = w - 2 * side;
     const int availH = stageH - 16;
@@ -290,6 +532,39 @@ void layout(int w, int h) {
         g_keys[3 + i] = rectOf(g_lcdRect.right + lcdGap, by, btnW, btnH);
         by += btnH + btnGap;
     }
+}
+
+// The panel is laid out at most this big, then scaled to fit the window.
+// Stretching the controls across a maximized monitor pulls the sticks apart
+// and makes the LCD blit draw a second copy.
+constexpr int kLayoutMaxW = 1100;
+constexpr int kLayoutMaxH = 900;
+
+void fitView(int cw, int ch) {
+    int lw = cw > 0 ? cw : kLayoutMaxW;
+    int lh = ch > 0 ? ch : kLayoutMaxH;
+    if (lw > kLayoutMaxW) lw = kLayoutMaxW;
+    if (lh > kLayoutMaxH) lh = kLayoutMaxH;
+    layout(lw, lh);
+    g_layoutW = lw;
+    g_layoutH = lh;
+    if (cw <= 0 || ch <= 0) {
+        g_viewX = g_viewY = 0;
+        g_viewW = lw;
+        g_viewH = lh;
+        return;
+    }
+    const float s = (std::min)(static_cast<float>(cw) / lw, static_cast<float>(ch) / lh);
+    g_viewW = (std::max)(1, static_cast<int>(lw * s));
+    g_viewH = (std::max)(1, static_cast<int>(lh * s));
+    g_viewX = (cw - g_viewW) / 2;
+    g_viewY = (ch - g_viewH) / 2;
+}
+
+void toLayout(int& x, int& y) {
+    if (g_viewW <= 0 || g_viewH <= 0 || g_layoutW <= 0 || g_layoutH <= 0) return;
+    x = (x - g_viewX) * g_layoutW / g_viewW;
+    y = (y - g_viewY) * g_layoutH / g_viewH;
 }
 
 float unitFromY(const RECT& track, int y) {
@@ -591,9 +866,12 @@ void paintLcd(HDC dc) {
     bmi.masks[0] = 0xF800;
     bmi.masks[1] = 0x07E0;
     bmi.masks[2] = 0x001F;
+    bmi.hdr.biSizeImage = static_cast<DWORD>(g_lcdW * g_lcdH * 2);
+    const int prev = SetStretchBltMode(dc, COLORONCOLOR);
     StretchDIBits(dc, g_lcdRect.left, g_lcdRect.top, g_lcdRect.right - g_lcdRect.left,
                   g_lcdRect.bottom - g_lcdRect.top, 0, 0, g_lcdW, g_lcdH, g_frame.data(),
                   reinterpret_cast<BITMAPINFO*>(&bmi), DIB_RGB_COLORS, SRCCOPY);
+    if (prev) SetStretchBltMode(dc, prev);
 }
 
 void rule(HDC dc, int y, int w) {
@@ -610,12 +888,21 @@ void paintAll(HWND hwnd) {
     HDC dc = BeginPaint(hwnd, &ps);
     RECT client;
     GetClientRect(hwnd, &client);
+    if (g_layoutW <= 0 || g_layoutH <= 0) fitView(client.right, client.bottom);
+    HBRUSH border = CreateSolidBrush(kStage);
+    FillRect(dc, &client, border);
+    DeleteObject(border);
     HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, client.right > 0 ? client.right : 1,
-                                        client.bottom > 0 ? client.bottom : 1);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, g_layoutW > 0 ? g_layoutW : 1,
+                                        g_layoutH > 0 ? g_layoutH : 1);
+    if (!bmp) {
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return;
+    }
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
-    RECT paper{0, 0, client.right, g_panelBottom};
-    RECT stage{0, g_panelBottom, client.right, client.bottom};
+    RECT paper{0, 0, g_layoutW, g_panelBottom};
+    RECT stage{0, g_panelBottom, g_layoutW, g_layoutH};
     HBRUSH paperBr = CreateSolidBrush(kPaper);
     HBRUSH stageBr = CreateSolidBrush(kStage);
     FillRect(mem, &paper, paperBr);
@@ -638,7 +925,7 @@ void paintAll(HWND hwnd) {
         RECT lab{g_potRect[i].left - 24, g_swRect[0].bottom + 4, g_potRect[i].right + 24, g_swRect[0].bottom + 20};
         textIn(mem, lab, potName[i], kInk, DT_CENTER | DT_TOP | DT_SINGLELINE);
     }
-    rule(mem, g_swRect[0].bottom + 28, client.right);
+    rule(mem, g_swRect[0].bottom + 28, g_layoutW);
 
     for (int i = 0; i < 6; ++i) {
         const uint32_t color = g_cfsColor[i];
@@ -649,7 +936,7 @@ void paintAll(HWND hwnd) {
         RECT lab{g_cfsRect[i].left - 10, g_cfsRect[i].bottom + 2, g_cfsRect[i].right + 10, g_cfsRect[i].bottom + 18};
         textIn(mem, lab, name, kInk, DT_CENTER | DT_TOP | DT_SINGLELINE);
     }
-    rule(mem, g_cfsRect[0].bottom + 24, client.right);
+    rule(mem, g_cfsRect[0].bottom + 24, g_layoutW);
 
     auto paintSide = [&](const Stick& s, int side, int vTrim, int hTrim) {
         for (int i = 0; i < 4; ++i) paintIcon(mem, s.icon[i], i, g_hold[side][i]);
@@ -675,14 +962,16 @@ void paintAll(HWND hwnd) {
     vSlider(mem, g_t6, g_trim[5], 5);
     labelUnder(mem, g_t6, 24, L"T6");
 
-    SelectObject(mem, g_font);
+    SelectObject(mem, g_fontKey ? g_fontKey : g_font);
     for (int i = 0; i < 7; ++i) {
-        fillRound(mem, g_keys[i], 4, kBtn, RGB(150, 150, 154));
+        fillRound(mem, g_keys[i], 6, kBtn, RGB(150, 150, 154));
         textIn(mem, g_keys[i], g_keyLabel[i], RGB(45, 45, 48), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     paintLcd(mem);
 
-    BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    StretchBlt(dc, g_viewX, g_viewY, g_viewW, g_viewH, mem, 0, 0, g_layoutW, g_layoutH, SRCCOPY);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -849,12 +1138,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE: {
             RECT r;
             GetClientRect(hwnd, &r);
-            if (r.right > 0 && r.bottom > 0) layout(r.right, r.bottom);
+            if (r.right > 0 && r.bottom > 0) fitView(r.right, r.bottom);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            const int x = static_cast<short>(LOWORD(lp));
-            const int y = static_cast<short>(HIWORD(lp));
+            int x = static_cast<short>(LOWORD(lp));
+            int y = static_cast<short>(HIWORD(lp));
+            toLayout(x, y);
             SetCapture(hwnd);
             g_drag = DragKind::None;
             g_heldSw = -1;
@@ -866,13 +1157,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             for (int i = 0; i < 8 && g_drag == DragKind::None; ++i) {
-                if (!inRect(inflate(g_swRect[i], 10), x, y)) continue;
+                if (usbOwnsSwitch(i) || !inRect(inflate(g_swRect[i], 10), x, y)) continue;
                 g_drag = DragKind::Switch;
                 g_dragIndex = i;
                 applySwitchUnit(i, unitFromY(g_swRect[i], y));
             }
             for (int i = 0; i < 2 && g_drag == DragKind::None; ++i) {
-                if (!inRect(inflate(g_potRect[i], 6), x, y)) continue;
+                if ((g_usbAxis & (1u << (4 + i))) || !inRect(inflate(g_potRect[i], 6), x, y)) continue;
                 g_drag = DragKind::Pot;
                 g_dragIndex = i;
                 g_dragV = i == 0 ? g_s1 : g_s2;
@@ -884,7 +1175,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_dragY = y;
             }
             for (int i = 0; i < 6 && g_drag == DragKind::None && g_heldSw < 0; ++i) {
-                if (!inRect(g_cfsRect[i], x, y)) continue;
+                if (usbOwnsSwitch(10 + i) || !inRect(g_cfsRect[i], x, y)) continue;
                 g_heldSw = i;
                 g_switches[10 + i] = 1;
                 simu::setSwitch(static_cast<uint8_t>(10 + i), 1);
@@ -916,11 +1207,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             hitArrow(g_t5Dn, 4, 0.04f);
             hitArrow(g_t6Up, 5, -0.04f);
             hitArrow(g_t6Dn, 5, 0.04f);
-            if (g_drag == DragKind::None && g_dragIndex != -2 && !g_joy && inRect(g_left.box, x, y)) {
+            if (g_drag == DragKind::None && g_dragIndex != -2 && (g_usbAxis & 0x3) == 0 && inRect(g_left.box, x, y)) {
                 g_drag = DragKind::Stick;
                 g_dragIndex = 0;
                 moveDrag(x, y);
-            } else if (g_drag == DragKind::None && g_dragIndex != -2 && !g_joy && inRect(g_right.box, x, y)) {
+            } else if (g_drag == DragKind::None && g_dragIndex != -2 && (g_usbAxis & 0xC) == 0 && inRect(g_right.box, x, y)) {
                 g_drag = DragKind::Stick;
                 g_dragIndex = 1;
                 moveDrag(x, y);
@@ -948,11 +1239,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_drag = DragKind::Trim;
                 g_dragIndex = 5;
                 moveDrag(x, y);
-            } else if (g_drag == DragKind::None && g_dragIndex != -2 && !g_joy && inRect(inflate(g_lsRect, 8), x, y)) {
+            } else if (g_drag == DragKind::None && g_dragIndex != -2 && (g_usbAxis & 0x40) == 0 && inRect(inflate(g_lsRect, 8), x, y)) {
                 g_drag = DragKind::Fader;
                 g_dragIndex = 0;
                 moveDrag(x, y);
-            } else if (g_drag == DragKind::None && g_dragIndex != -2 && !g_joy && inRect(inflate(g_rsRect, 8), x, y)) {
+            } else if (g_drag == DragKind::None && g_dragIndex != -2 && (g_usbAxis & 0x80) == 0 && inRect(inflate(g_rsRect, 8), x, y)) {
                 g_drag = DragKind::Fader;
                 g_dragIndex = 1;
                 moveDrag(x, y);
@@ -979,8 +1270,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEMOVE: {
             if (!(wp & MK_LBUTTON) || g_drag == DragKind::None) return 0;
-            const int x = static_cast<short>(LOWORD(lp));
-            const int y = static_cast<short>(HIWORD(lp));
+            int x = static_cast<short>(LOWORD(lp));
+            int y = static_cast<short>(HIWORD(lp));
+            toLayout(x, y);
             if (g_drag == DragKind::Touch) {
                 int16_t lx = 0, ly = 0;
                 if (lcdPoint(x, y, lx, ly)) simu::touchDown(lx, ly);
@@ -1025,7 +1317,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             onKey(wp, false, false);
             return 0;
         case WM_TIMER: {
-            if (!g_joy || g_drag == DragKind::None) pollJoystick();
+            pollJoystick();
             const std::wstring badge = widen(module_serial::linkBadge());
             if (badge != g_badgeText) {
                 g_badgeText = badge;
@@ -1039,7 +1331,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_frame.assign(static_cast<size_t>(g_lcdW) * g_lcdH * 2, 0);
                     RECT r;
                     GetClientRect(hwnd, &r);
-                    layout(r.right, r.bottom);
+                    fitView(r.right, r.bottom);
                 }
             }
             bool leds = false;
@@ -1063,6 +1355,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 1);
+            closeUsb();
             PostQuitMessage(0);
             return 0;
         default:
@@ -1119,6 +1412,8 @@ int main(int argc, char** argv) {
                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     g_fontSm = CreateFontW(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_fontKey = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndProc;
@@ -1143,5 +1438,6 @@ int main(int argc, char** argv) {
     module_serial::shutdown();
     if (g_font) DeleteObject(g_font);
     if (g_fontSm) DeleteObject(g_fontSm);
+    if (g_fontKey) DeleteObject(g_fontKey);
     return 0;
 }

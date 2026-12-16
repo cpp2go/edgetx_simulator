@@ -45,6 +45,8 @@ target_link_libraries(edgetx_simulator PRIVATE
     "${EDGETX_SIM_LIB}"
     winmm
     setupapi
+    dinput8
+    dxguid
 )
 
 # The DLL has to sit next to the exe. The build script copies it; this also
