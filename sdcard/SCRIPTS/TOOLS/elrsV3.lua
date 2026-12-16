@@ -818,22 +818,21 @@ local function touch2evt(event, touchState)
   -- folder / command / exit row) is ENTER.
   touchState = touchState or {}
   if event == EVT_TOUCH_TAP then
-    if textSize and textSize > 0 and touchState.y then
-      local row = math.floor((touchState.y - (textYoffset or 0)) / textSize)
+    -- Hit the row under the cursor. A miss must not confirm the highlighted row.
+    local y = touchState.y
+    if textSize and textSize > 0 and y then
+      local row = math.floor((y - (textYoffset or 0)) / textSize)
       if row >= 1 and row <= (maxLineIndex or 0) + 1 then
         local idx = pageOffset + row
         local field = getField(idx)
-        if field and field.name and idx ~= lineIndex then
+        if field and field.name then
           lineIndex = idx
           edit = nil
-          if field.type and field.type >= 11 and field.type ~= 12 then
-            return EVT_VIRTUAL_ENTER
-          end
-          return nil
+          return EVT_VIRTUAL_ENTER
         end
       end
     end
-    return EVT_VIRTUAL_ENTER
+    return nil
   end
   return (touchState.swipeLeft and EVT_VIRTUAL_EXIT)
     or (touchState.swipeRight  and EVT_VIRTUAL_ENTER)
