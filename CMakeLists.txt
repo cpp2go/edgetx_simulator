@@ -17,12 +17,31 @@ file(TO_CMAKE_PATH "${EDGETX_SD_DIR}" EDGETX_SD_DIR)
 set(EDGETX_SEED_DIR "E:/develop/dev/edgetx_apk/app/src/main/assets/sdcard"
     CACHE PATH "Bundled SD card tree")
 
+get_filename_component(_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+find_program(WINDRES_EXE windres HINTS "${_cxx_dir}" "C:/mingw64/bin")
+if(NOT WINDRES_EXE)
+    message(FATAL_ERROR "windres not found")
+endif()
+set(_icon_obj "${CMAKE_CURRENT_BINARY_DIR}/edgetx_icon.o")
+add_custom_command(
+    OUTPUT "${_icon_obj}"
+    COMMAND "${WINDRES_EXE}" -O coff
+        -i "${CMAKE_CURRENT_SOURCE_DIR}/resources/edgetx.rc"
+        -o "${_icon_obj}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/edgetx.rc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/edgetx.ico"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/resources"
+    VERBATIM)
+set_source_files_properties("${_icon_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
 add_executable(edgetx_simulator
     src/main.cpp
     src/log.cpp
     src/simu_host.cpp
     src/module_serial.cpp
     src/audio.cpp
+    "${_icon_obj}"
 )
 
 target_compile_definitions(edgetx_simulator PRIVATE

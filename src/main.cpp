@@ -108,6 +108,7 @@ int g_dragIndex = -1;
 float g_dragV = 0.5f;
 int g_dragY = 0;
 std::vector<uint8_t> g_frame;
+std::vector<uint32_t> g_frame32;
 int g_lcdW = 0;
 int g_lcdH = 0;
 HFONT g_font = nullptr;
@@ -847,30 +848,36 @@ void labelUnder(HDC dc, RECT groove, int extra, const wchar_t* text) {
 }
 
 void paintLcd(HDC dc) {
-    if (g_frame.empty() || g_lcdW <= 0) {
+    if (g_frame.empty() || g_lcdW <= 0 || g_lcdH <= 0) {
         HBRUSH frame = CreateSolidBrush(RGB(0, 0, 0));
         FillRect(dc, &g_lcdRect, frame);
         DeleteObject(frame);
         return;
     }
-    struct {
-        BITMAPINFOHEADER hdr;
-        DWORD masks[3];
-    } bmi{};
-    bmi.hdr.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.hdr.biWidth = g_lcdW;
-    bmi.hdr.biHeight = -g_lcdH;
-    bmi.hdr.biPlanes = 1;
-    bmi.hdr.biBitCount = 16;
-    bmi.hdr.biCompression = BI_BITFIELDS;
-    bmi.masks[0] = 0xF800;
-    bmi.masks[1] = 0x07E0;
-    bmi.masks[2] = 0x001F;
-    bmi.hdr.biSizeImage = static_cast<DWORD>(g_lcdW * g_lcdH * 2);
+    const int pixels = g_lcdW * g_lcdH;
+    g_frame32.resize(static_cast<size_t>(pixels));
+    const auto* src = reinterpret_cast<const uint16_t*>(g_frame.data());
+    for (int i = 0; i < pixels; ++i) {
+        const uint16_t p = src[i];
+        uint32_t r = (p >> 11) & 31u;
+        uint32_t g = (p >> 5) & 63u;
+        uint32_t b = p & 31u;
+        r = (r << 3) | (r >> 2);
+        g = (g << 2) | (g >> 4);
+        b = (b << 3) | (b >> 2);
+        g_frame32[static_cast<size_t>(i)] = (r << 16) | (g << 8) | b;
+    }
+    BITMAPINFOHEADER hdr{};
+    hdr.biSize = sizeof(hdr);
+    hdr.biWidth = g_lcdW;
+    hdr.biHeight = -g_lcdH;
+    hdr.biPlanes = 1;
+    hdr.biBitCount = 32;
+    hdr.biCompression = BI_RGB;
     const int prev = SetStretchBltMode(dc, COLORONCOLOR);
     StretchDIBits(dc, g_lcdRect.left, g_lcdRect.top, g_lcdRect.right - g_lcdRect.left,
-                  g_lcdRect.bottom - g_lcdRect.top, 0, 0, g_lcdW, g_lcdH, g_frame.data(),
-                  reinterpret_cast<BITMAPINFO*>(&bmi), DIB_RGB_COLORS, SRCCOPY);
+                  g_lcdRect.bottom - g_lcdRect.top, 0, 0, g_lcdW, g_lcdH, g_frame32.data(),
+                  reinterpret_cast<BITMAPINFO*>(&hdr), DIB_RGB_COLORS, SRCCOPY);
     if (prev) SetStretchBltMode(dc, prev);
 }
 
@@ -888,10 +895,9 @@ void paintAll(HWND hwnd) {
     HDC dc = BeginPaint(hwnd, &ps);
     RECT client;
     GetClientRect(hwnd, &client);
-    if (g_layoutW <= 0 || g_layoutH <= 0) fitView(client.right, client.bottom);
-    HBRUSH border = CreateSolidBrush(kStage);
-    FillRect(dc, &client, border);
-    DeleteObject(border);
+    const int cw = client.right > 0 ? client.right : 1;
+    const int ch = client.bottom > 0 ? client.bottom : 1;
+    if (g_layoutW <= 0 || g_layoutH <= 0) fitView(cw, ch);
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = CreateCompatibleBitmap(dc, g_layoutW > 0 ? g_layoutW : 1,
                                         g_layoutH > 0 ? g_layoutH : 1);
@@ -969,9 +975,31 @@ void paintAll(HWND hwnd) {
     }
     paintLcd(mem);
 
-    SetStretchBltMode(dc, HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, nullptr);
-    StretchBlt(dc, g_viewX, g_viewY, g_viewW, g_viewH, mem, 0, 0, g_layoutW, g_layoutH, SRCCOPY);
+    // Present in one blit. Filling the window first, then stretching the panel
+    // over it, shows a black frame on every refresh while the splash is moving.
+    const bool identity = g_viewX == 0 && g_viewY == 0 && g_viewW == g_layoutW &&
+                          g_viewH == g_layoutH && g_viewW == cw && g_viewH == ch;
+    if (identity) {
+        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+    } else {
+        HDC screen = CreateCompatibleDC(dc);
+        HBITMAP screenBmp = CreateCompatibleBitmap(dc, cw, ch);
+        if (screenBmp) {
+            HGDIOBJ oldScreen = SelectObject(screen, screenBmp);
+            HBRUSH border = CreateSolidBrush(kStage);
+            RECT box{0, 0, cw, ch};
+            FillRect(screen, &box, border);
+            DeleteObject(border);
+            SetStretchBltMode(screen, HALFTONE);
+            SetBrushOrgEx(screen, 0, 0, nullptr);
+            StretchBlt(screen, g_viewX, g_viewY, g_viewW, g_viewH, mem, 0, 0, g_layoutW, g_layoutH,
+                       SRCCOPY);
+            BitBlt(dc, 0, 0, cw, ch, screen, 0, 0, SRCCOPY);
+            SelectObject(screen, oldScreen);
+            DeleteObject(screenBmp);
+        }
+        DeleteDC(screen);
+    }
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -1415,13 +1443,20 @@ int main(int argc, char** argv) {
     g_fontKey = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-    WNDCLASSW wc{};
+    HICON iconBig = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+    HICON iconSmall = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
     wc.lpszClassName = L"EdgeTxSimulator";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(kPaper);
-    RegisterClassW(&wc);
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
+    wc.hIcon = iconBig;
+    wc.hIconSm = iconSmall ? iconSmall : iconBig;
+    RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"EdgeTX   CRSF 未连接", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                              CW_USEDEFAULT, CW_USEDEFAULT, 1060, 900, nullptr, nullptr, inst, nullptr);

@@ -24,6 +24,7 @@ UseSetupLdr=x64
 PrivilegesRequired=lowest
 MinVersion=10.0
 WizardStyle=modern
+SetupIconFile=..\resources\edgetx.ico
 UninstallDisplayIcon={app}\{#MyAppExe}
 CloseApplications=yes
 
