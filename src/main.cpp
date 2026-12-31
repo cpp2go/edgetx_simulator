@@ -1468,9 +1468,11 @@ int main(int argc, char** argv) {
         DispatchMessageW(&msg);
     }
 
+    // Close the module port first: stopping the firmware takes a moment, and a
+    // relaunch during that window would find the COM port still in use.
+    module_serial::shutdown();
     audio::stop();
     simu::stop();
-    module_serial::shutdown();
     if (g_font) DeleteObject(g_font);
     if (g_fontSm) DeleteObject(g_fontSm);
     if (g_fontKey) DeleteObject(g_fontKey);

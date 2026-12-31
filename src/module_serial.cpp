@@ -1,7 +1,7 @@
 // RF module bridge. Same rules as the Android host (RcModuleSerial):
 //
 //   internal slot (AUX1, port 0)  Espressif USB Serial/JTAG, VID 303A
-//   external slot (AUX2, port 1)  CH340, VID 1A86
+//   external slot (AUX2, port 1)  CH340, VID 1A86, or ESP, VID 303A
 //
 // Only the slot the model enables is opened. Internal wins when both are on.
 // The external CH340 walks baud rates until a CRC-valid CRSF frame arrives.
@@ -40,6 +40,7 @@ constexpr int kModuleCrossfire = 5;
 constexpr int kCrsfLockFrames = 3;
 constexpr int kCrsfLockTimeoutMs = 5000;
 constexpr int kAutoBaudStepMs = 3000;
+constexpr int kSilentSwapMs = 3000;
 constexpr int kFineSteps = 17;
 constexpr double kFineStep = 0.015;
 constexpr int kFineStepMs = 2000;
@@ -84,6 +85,8 @@ struct Link {
 
     std::string forced;
     std::string openedName;
+    std::string rejected;  // sent nothing; the other candidate is tried instead
+    uint64_t openedMs = 0;
     HANDLE handle = INVALID_HANDLE_VALUE;
     std::mutex io;
     std::atomic<bool> stopIo{false};
@@ -496,7 +499,9 @@ bool openCom(Link& link, const std::string& name) {
     HANDLE h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        log_line("%s: cannot open %s (%lu)", link.role, name.c_str(), GetLastError());
+        const DWORD err = GetLastError();
+        log_line("%s: cannot open %s (%lu)%s", link.role, name.c_str(), err,
+                 err == ERROR_ACCESS_DENIED ? " - the port is in use by another program" : "");
         return false;
     }
     COMMTIMEOUTS to{};
@@ -515,6 +520,7 @@ bool openCom(Link& link, const std::string& name) {
         std::lock_guard<std::mutex> lock(link.io);
         link.handle = h;
         link.openedName = name;
+        link.openedMs = nowMs();
     }
     PortState* state = portAt(link.port);
     const int baud = state && state->baud.load() > 0 ? static_cast<int>(state->baud.load()) : 400000;
@@ -598,12 +604,33 @@ bool belongsTo(const Link& link, const ComDev& dev) {
     return dev.vid == kCh340Vid;
 }
 
-const ComDev* choosePort(const Link& link, const std::vector<ComDev>& devs) {
+const ComDev* pickCandidate(const Link& link, const std::vector<ComDev>& devs,
+                            const std::string& skip) {
     for (const ComDev& dev : devs) {
-        if (!belongsTo(link, dev) || claimedByOther(link, dev.name)) continue;
+        if (dev.name == skip || !belongsTo(link, dev) || claimedByOther(link, dev.name)) continue;
         return &dev;
     }
+    // The external slot can also host an ESP module (OpenX1 and the like)
+    // whose native USB is the CRSF port. The monitor already gives the
+    // internal slot priority when both RF slots are enabled.
+    if (!link.internal) {
+        for (const ComDev& dev : devs) {
+            if (dev.name == skip || isVirtual(dev) || dev.vid != kEspressifVid ||
+                claimedByOther(link, dev.name))
+                continue;
+            return &dev;
+        }
+    }
     return nullptr;
+}
+
+const ComDev* choosePort(Link& link, const std::vector<ComDev>& devs) {
+    if (const ComDev* dev = pickCandidate(link, devs, link.rejected)) return dev;
+    if (link.rejected.empty()) return nullptr;
+    // Nothing but the passed-over port is left, so give it another chance:
+    // its module may have been plugged in since.
+    link.rejected.clear();
+    return pickCandidate(link, devs, {});
 }
 
 void openWhenAvailable(Link& link) {
@@ -648,6 +675,26 @@ void followBestPort(Link& link) {
     log_line("%s: leaving %s, the module port is %s", link.role, opened.c_str(),
              chosen ? chosen->name.c_str() : "gone");
     closeLink(link);
+}
+
+// A port that opens but never sends a single byte is not the module, for
+// example an idle CH340 adapter sitting on the external slot while the
+// module's own USB port carries the CRSF link. Switch to the other
+// candidate instead of sweeping baud rates on the silent one.
+bool switchSilentPort(Link& link) {
+    if (!link.forced.empty() || link.handle == INVALID_HANDLE_VALUE) return false;
+    if (!link.firmwareOpen || link.crsfSeen || link.deviceRx != 0) return false;
+    if (link.openedMs == 0 || nowMs() - link.openedMs < kSilentSwapMs) return false;
+
+    const std::vector<ComDev> devs = listComs();
+    std::string opened;
+    if (!openedPort(link, opened)) return false;
+    const ComDev* other = pickCandidate(link, devs, opened);
+    if (!other) return false;
+    log_line("%s: %s sent nothing, trying %s", link.role, opened.c_str(), other->name.c_str());
+    link.rejected = opened;
+    closeLink(link);
+    return true;
 }
 
 void monitorInactive(Link& link) {
@@ -710,6 +757,11 @@ void monitorActive(Link& link) {
                      p->txBytes.load(), p->rxBytes.load(), p->dropped.load(), link.appliedBaud,
                      link.openedName.c_str());
         }
+    }
+
+    if (switchSilentPort(link)) {
+        openWhenAvailable(link);
+        return;
     }
 
     char line[256];
